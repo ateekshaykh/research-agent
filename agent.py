@@ -1,18 +1,19 @@
 """
-Research Assistant Agent — core loop
-=====================================
-Given a topic or question, this autonomously searches the web, reads and
+Research Assistant Agent
+========================
+Give it a topic or question; it autonomously searches the web, reads and
 summarizes sources, decides whether it has enough information, and produces
 a final synthesized report with citations.
 
-This module exposes the agent loop as a generator (`run_agent_stream`) that
-yields progress events as it works, so a caller (e.g. the FastAPI app in
-`app.py`) can stream live updates to a UI. `run_agent` is a thin synchronous
-wrapper around it for scripts/tests that just want the final report string.
+Usage:
+    python agent.py "What are the tradeoffs of vector databases vs. graph databases for RAG?"
+    python agent.py "your topic" --max-iterations 8 --output report.md
 """
 
+import argparse
 import json
 import os
+import sys
 
 from dotenv import load_dotenv
 from openai import OpenAI
@@ -23,7 +24,6 @@ load_dotenv()
 
 MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
 MAX_ITERATIONS_DEFAULT = 6
-RESULT_PREVIEW_CHARS = 400
 
 SYSTEM_PROMPT = """You are a careful research assistant agent. You answer the \
 user's research question by actively gathering information with tools \
@@ -114,109 +114,104 @@ def call_tool(name: str, arguments: dict):
         return f"error running {name}: {e}"
 
 
-def _preview(result) -> str:
-    text = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
-    if len(text) > RESULT_PREVIEW_CHARS:
-        text = text[:RESULT_PREVIEW_CHARS] + "…"
-    return text
-
-
-def run_agent_stream(question: str, max_iterations: int = MAX_ITERATIONS_DEFAULT):
-    """
-    Run the agent loop, yielding progress events as dicts:
-      {"type": "status", "message": str}
-      {"type": "tool_call", "round": int, "name": str, "args": dict}
-      {"type": "tool_result", "round": int, "name": str, "preview": str}
-      {"type": "final", "report": str}
-      {"type": "error", "message": str}
-    The generator always ends with either a "final" or an "error" event.
-    """
-    if not os.getenv("OPENAI_API_KEY"):
-        yield {
-            "type": "error",
-            "message": "OPENAI_API_KEY is not set. Copy .env.example to .env and add your key.",
-        }
-        return
-
+def run_agent(question: str, max_iterations: int = MAX_ITERATIONS_DEFAULT, verbose: bool = True) -> str:
     client = OpenAI()
+
     messages = [
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": question},
     ]
 
-    yield {"type": "status", "message": f"Starting research on: {question}"}
-
-    try:
-        for i in range(max_iterations):
-            yield {"type": "status", "message": f"Round {i + 1}: thinking…"}
-
-            response = client.chat.completions.create(
-                model=MODEL,
-                messages=messages,
-                tools=TOOLS,
-                tool_choice="auto",
-            )
-            message = response.choices[0].message
-
-            if not message.tool_calls:
-                yield {"type": "final", "report": message.content}
-                return
-
-            messages.append(message.model_dump(exclude_none=True))
-
-            for tool_call in message.tool_calls:
-                name = tool_call.function.name
-                try:
-                    arguments = json.loads(tool_call.function.arguments or "{}")
-                except json.JSONDecodeError:
-                    arguments = {}
-
-                yield {"type": "tool_call", "round": i + 1, "name": name, "args": arguments}
-
-                result = call_tool(name, arguments)
-
-                yield {
-                    "type": "tool_result",
-                    "round": i + 1,
-                    "name": name,
-                    "preview": _preview(result),
-                }
-
-                messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": tool_call.id,
-                        "content": json.dumps(result, ensure_ascii=False)
-                        if not isinstance(result, str)
-                        else result,
-                    }
-                )
-
-        # Hit the iteration cap: force a final answer with whatever's in
-        # context, without letting it call more tools.
-        yield {"type": "status", "message": "Search limit reached, writing final report…"}
-        messages.append(
-            {
-                "role": "user",
-                "content": (
-                    "You've reached the search limit. Write the best final report "
-                    "you can now, in the format described earlier, using only the "
-                    "information already gathered above."
-                ),
-            }
+    for i in range(max_iterations):
+        response = client.chat.completions.create(
+            model=MODEL,
+            messages=messages,
+            tools=TOOLS,
+            tool_choice="auto",
         )
-        response = client.chat.completions.create(model=MODEL, messages=messages)
-        yield {"type": "final", "report": response.choices[0].message.content}
-    except Exception as e:
-        yield {"type": "error", "message": str(e)}
+        message = response.choices[0].message
+
+        if not message.tool_calls:
+            # No tool call -> the model is giving its final answer.
+            return message.content
+
+        # Record the assistant's tool-call turn, then run each tool and
+        # append its result before looping back.
+        messages.append(message.model_dump(exclude_none=True))
+
+        for tool_call in message.tool_calls:
+            name = tool_call.function.name
+            try:
+                arguments = json.loads(tool_call.function.arguments or "{}")
+            except json.JSONDecodeError:
+                arguments = {}
+
+            if verbose:
+                arg_preview = json.dumps(arguments)
+                print(f"  [round {i+1}] {name}({arg_preview})", file=sys.stderr)
+
+            result = call_tool(name, arguments)
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": tool_call.id,
+                    "content": json.dumps(result, ensure_ascii=False)
+                    if not isinstance(result, str)
+                    else result,
+                }
+            )
+
+    # Hit the iteration cap: force a final answer with whatever's in context,
+    # without letting it call more tools.
+    messages.append(
+        {
+            "role": "user",
+            "content": (
+                "You've reached the search limit. Write the best final report "
+                "you can now, in the format described earlier, using only the "
+                "information already gathered above."
+            ),
+        }
+    )
+    response = client.chat.completions.create(model=MODEL, messages=messages)
+    return response.choices[0].message.content
 
 
-def run_agent(question: str, max_iterations: int = MAX_ITERATIONS_DEFAULT) -> str:
-    """Run the agent to completion and return just the final report string."""
-    report = None
-    for event in run_agent_stream(question, max_iterations=max_iterations):
-        if event["type"] == "final":
-            report = event["report"]
-        elif event["type"] == "error":
-            raise RuntimeError(event["message"])
-    return report or ""
+def main():
+    parser = argparse.ArgumentParser(description="Research assistant agent")
+    parser.add_argument("question", nargs="?", help="The research topic or question")
+    parser.add_argument(
+        "--max-iterations",
+        type=int,
+        default=MAX_ITERATIONS_DEFAULT,
+        help=f"Max search/fetch rounds before forcing a final answer (default {MAX_ITERATIONS_DEFAULT})",
+    )
+    parser.add_argument("--output", help="Save the final report to this file (markdown)")
+    parser.add_argument("--quiet", action="store_true", help="Suppress tool-call progress logging")
+    args = parser.parse_args()
+
+    if not os.getenv("OPENAI_API_KEY"):
+        print(
+            "OPENAI_API_KEY is not set. Copy .env.example to .env and add your key, "
+            "or export OPENAI_API_KEY in your shell.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    question = args.question or input("Research question: ").strip()
+    if not question:
+        print("No question given.", file=sys.stderr)
+        sys.exit(1)
+
+    report = run_agent(question, max_iterations=args.max_iterations, verbose=not args.quiet)
+
+    print("\n" + report)
+
+    if args.output:
+        with open(args.output, "w") as f:
+            f.write(report)
+        print(f"\n[saved to {args.output}]", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()
