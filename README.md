@@ -54,6 +54,35 @@ python agent.py "your topic" --max-iterations 8 --output report.md
 
 If you omit the question on the command line, it will prompt you for one.
 
+## Running it as a Discord bot
+
+`discord_bot.py` wraps the same `run_agent()` loop behind a `/research`
+slash command.
+
+1. Create an application at the
+   [Discord Developer Portal](https://discord.com/developers/applications) ->
+   **New Application**.
+2. **Bot** tab -> **Reset Token** -> copy the token into `.env` as
+   `DISCORD_BOT_TOKEN` (see `.env.example`).
+3. **OAuth2 -> URL Generator** -> check scopes `bot` and
+   `applications.commands`, and bot permission `Send Messages` -> open the
+   generated URL to invite the bot to your server.
+4. Install the extra dependency and run it:
+
+   ```bash
+   pip install -r requirements.txt
+   python discord_bot.py
+   ```
+
+5. In your server, type `/research question:<your question>`. The bot
+   defers its reply (research can take a while) then posts the report --
+   as a normal message if it's short, or as an attached `report.md` if it's
+   long, since Discord caps messages at 2000 characters.
+
+The bot process needs to keep running for the slash command to work (run it
+on a machine/server you leave on, e.g. a small VPS, Raspberry Pi, or a
+background process on your own computer).
+
 ## A note on testing this in a sandboxed environment
 
 This project was built and syntax-checked in a sandboxed cloud container
